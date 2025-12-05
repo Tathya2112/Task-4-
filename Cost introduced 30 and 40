@@ -1,0 +1,430 @@
+"""
+Task 4: Minimize Total Overtime Cost
+Machine OT: $30/hour, Support Personnel: $40/hour
+"""
+
+import pandas as pd
+import pulp
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+from matplotlib.patches import Rectangle
+
+# ============= CONSTANTS =============
+REGULAR_TIME_LIMIT = 120
+MAX_OVERTIME = 48
+TOTAL_AVAILABLE_HOURS = 168
+BIG_M = 168
+
+# Cost parameters
+MACHINE_OT_COST = 30  # $/hour per machine
+SUPPORT_COST = 40     # $/hour for support personnel (duration-based)
+
+# ============= DATA =============
+demand_week1 = [3500, 3000, 4000, 4000, 2800]
+
+production_rates = {
+    'Part1': [40, 35, None, None, None],
+    'Part2': [None, 25, 30, 35, None],
+    'Part3': [None, None, None, 50, None],
+    'Part4': [60, None, None, None, 60],
+    'Part5': [None, None, 45, None, 50]
+}
+
+rates_df = pd.DataFrame(production_rates,
+                        index=['Machine1', 'Machine2', 'Machine3', 'Machine4', 'Machine5'])
+
+yields = [0.60, 0.55, 0.75, 0.65, 0.60]
+yields_dict = dict(zip(['Part1', 'Part2', 'Part3', 'Part4', 'Part5'], yields))
+
+setup_times_data = {
+    'Part1': [8, 10, None, None, None],
+    'Part2': [None, 8, 10, 8, None],
+    'Part3': [None, None, None, 12, None],
+    'Part4': [8, None, None, None, 8],
+    'Part5': [None, None, 24, None, 20]
+}
+
+setup_times_df = pd.DataFrame(setup_times_data,
+                              index=['Machine1', 'Machine2', 'Machine3', 'Machine4', 'Machine5'])
+
+parts = ['Part1', 'Part2', 'Part3', 'Part4', 'Part5']
+machines = ['Machine1', 'Machine2', 'Machine3', 'Machine4', 'Machine5']
+
+machine_capabilities = {
+    'Machine1': ['Part1', 'Part4'],
+    'Machine2': ['Part1', 'Part2'],
+    'Machine3': ['Part2', 'Part5'],
+    'Machine4': ['Part2', 'Part3'],
+    'Machine5': ['Part4', 'Part5']
+}
+
+# Part colors - Black, Grey, Blue, Red, Yellow
+part_colors = {
+    'Part1': '#000000',  # Black
+    'Part2': '#808080',  # Grey
+    'Part3': '#0000FF',  # Blue
+    'Part4': '#FF0000',  # Red
+    'Part5': '#FFFF00'   # Yellow
+}
+
+# ============= CREATE MODEL =============
+print("=" * 80)
+print("TASK 4: MINIMIZE TOTAL OVERTIME COST")
+print("=" * 80)
+print(f"\nCost Structure:")
+print(f"  Machine Overtime: ${MACHINE_OT_COST}/hour")
+print(f"  Support Personnel: ${SUPPORT_COST}/hour (duration-based)")
+print(f"  Total Cost = ${MACHINE_OT_COST} × (Total OT) + ${SUPPORT_COST} × (Max OT)")
+
+prob = pulp.LpProblem("Task4_Minimize_Total_Cost", pulp.LpMinimize)
+
+# Decision Variables
+x = pulp.LpVariable.dicts("x", [(i, j) for i in parts for j in machines], 
+                          lowBound=0, cat='Continuous')
+b = pulp.LpVariable.dicts("b", [(i, j) for i in parts for j in machines], 
+                          cat='Binary')
+theta = pulp.LpVariable.dicts("theta", machines, lowBound=0, cat='Continuous')
+theta_max = pulp.LpVariable("theta_max", lowBound=0, cat='Continuous')
+
+# Objective: Minimize total cost (Machine OT + Support Personnel)
+prob += (MACHINE_OT_COST * pulp.lpSum([theta[m] for m in machines]) + 
+         SUPPORT_COST * theta_max), "Total_Overtime_Cost"
+
+# Constraints
+# 1. Demand satisfaction
+for idx, part in enumerate(parts):
+    valid_machines = [m for m in machines if pd.notna(rates_df.loc[m, part])]
+    if valid_machines:
+        prob += pulp.lpSum([rates_df.loc[m, part] * x[part, m] * yields_dict[part]
+                           for m in valid_machines]) >= demand_week1[idx]
+
+# 2. Machine time constraints
+for machine in machines:
+    time_components = []
+    for part in parts:
+        if pd.notna(rates_df.loc[machine, part]):
+            time_components.append(x[part, machine])
+            if pd.notna(setup_times_df.loc[machine, part]):
+                time_components.append(setup_times_df.loc[machine, part] * b[part, machine])
+    if time_components:
+        prob += pulp.lpSum(time_components) <= REGULAR_TIME_LIMIT + theta[machine]
+
+# 3. Maximum overtime limit
+for machine in machines:
+    prob += theta[machine] <= MAX_OVERTIME
+
+# 4. Big-M constraints
+for part in parts:
+    for machine in machines:
+        if pd.notna(rates_df.loc[machine, part]):
+            prob += x[part, machine] <= BIG_M * b[part, machine]
+        else:
+            prob += x[part, machine] == 0
+            prob += b[part, machine] == 0
+
+# 5. Link theta_max to all theta values
+for machine in machines:
+    prob += theta_max >= theta[machine]
+
+# Solve
+print("\nSolving...")
+prob.solve(pulp.PULP_CBC_CMD(msg=0))
+print(f"Status: {pulp.LpStatus[prob.status]}")
+
+# Extract results
+schedule = pd.DataFrame(index=machines, columns=parts)
+for part in parts:
+    for machine in machines:
+        if pd.notna(rates_df.loc[machine, part]):
+            value = pulp.value(x[part, machine])
+            schedule.loc[machine, part] = round(value, 2) if value and value > 0.001 else 0
+        else:
+            schedule.loc[machine, part] = None
+
+overtime_data = {m: round(pulp.value(theta[m]), 2) if pulp.value(theta[m]) > 0.001 else 0
+                 for m in machines}
+total_overtime = sum(overtime_data.values())
+max_overtime = round(pulp.value(theta_max), 2)
+
+# Calculate costs
+machine_cost = total_overtime * MACHINE_OT_COST
+support_cost = max_overtime * SUPPORT_COST
+total_cost = machine_cost + support_cost
+
+print(f"\nOvertime Metrics:")
+print(f"  Total Overtime: {total_overtime:.2f} hours")
+print(f"  Maximum Overtime: {max_overtime:.2f} hours")
+
+print(f"\nCost Breakdown:")
+print(f"  Machine OT Cost: {total_overtime:.2f}h × ${MACHINE_OT_COST} = ${machine_cost:.2f}")
+print(f"  Support Staff Cost: {max_overtime:.2f}h × ${SUPPORT_COST} = ${support_cost:.2f}")
+print(f"  TOTAL COST: ${total_cost:.2f}")
+
+# ============= VISUALIZATION =============
+fig = plt.figure(figsize=(18, 10))
+gs = fig.add_gridspec(5, 2, width_ratios=[1, 3], hspace=0.05, wspace=0.15,
+                      left=0.05, right=0.98, top=0.94, bottom=0.05)
+
+# LEFT: TABLE
+ax_table = fig.add_subplot(gs[:, 0])
+ax_table.axis('off')
+
+table_data = [['Machine', 'Part1', 'Part2', 'Part3', 'Part4', 'Part5']]
+for machine in machines:
+    row = [machine]
+    for part in parts:
+        value = schedule.loc[machine, part]
+        can_produce = part in machine_capabilities[machine]
+        if not can_produce:
+            row.append('-')
+        elif pd.notna(value) and value > 0.001:
+            row.append(f'{value:.1f}')
+        else:
+            row.append('')
+    table_data.append(row)
+
+table = ax_table.table(cellText=table_data, cellLoc='center', loc='center',
+                      colWidths=[0.18, 0.16, 0.16, 0.16, 0.16, 0.16])
+table.auto_set_font_size(False)
+table.set_fontsize(10)
+table.scale(1, 2.5)
+
+for i in range(len(table_data)):
+    for j in range(len(table_data[0])):
+        cell = table[(i, j)]
+        if i == 0:
+            cell.set_facecolor('#E8E8E8')
+            cell.set_text_props(weight='bold', size=11)
+            cell.set_edgecolor('black')
+            cell.set_linewidth(1.5)
+        else:
+            if j == 0:
+                cell.set_facecolor('#F0F0F0')
+                cell.set_text_props(weight='bold')
+            else:
+                part = parts[j-1]
+                machine = machines[i-1]
+                cell_text = table_data[i][j]
+                can_produce = part in machine_capabilities[machine]
+                if cell_text == '-':
+                    cell.set_facecolor('#F8F8F8')
+                elif cell_text and cell_text != '' and can_produce:
+                    cell.set_facecolor(part_colors[part])
+                    cell.set_alpha(0.7)
+                    # Add white text for black cells
+                    if part == 'Part1':  # Black
+                        cell.set_text_props(color='white', weight='bold')
+            cell.set_edgecolor('black')
+            cell.set_linewidth(0.5)
+
+ax_table.text(0.5, 0.98, 'Week 1 Production Schedule (Hours)',
+             ha='center', va='top', fontsize=12, fontweight='bold',
+             transform=ax_table.transAxes)
+
+# RIGHT: GANTT CHART
+ax_gantt = fig.add_subplot(gs[:, 1])
+y_pos = 0
+y_labels = []
+y_ticks = []
+
+for machine in machines:
+    current_time = 0
+    for part in parts:
+        hours = schedule.loc[machine, part]
+        if hours is not None and hours > 0:
+            setup_time = setup_times_df.loc[machine, part]
+            if pd.notna(setup_time) and pulp.value(b[part, machine]) > 0.5:
+                setup_end = current_time + setup_time
+                
+                # Determine text color for visibility
+                text_color = 'white' if part == 'Part1' else 'black'
+                
+                if current_time < REGULAR_TIME_LIMIT and setup_end > REGULAR_TIME_LIMIT:
+                    regular_setup = REGULAR_TIME_LIMIT - current_time
+                    ot_setup = setup_time - regular_setup
+                    setup_rect1 = Rectangle((current_time, y_pos - 0.35), regular_setup, 0.7,
+                                          facecolor=part_colors[part], edgecolor='black', 
+                                          linewidth=1, alpha=0.4)
+                    ax_gantt.add_patch(setup_rect1)
+                    setup_rect2 = Rectangle((REGULAR_TIME_LIMIT, y_pos - 0.35), ot_setup, 0.7,
+                                          facecolor=part_colors[part], edgecolor='red', 
+                                          linewidth=1, alpha=0.4, hatch='///')
+                    ax_gantt.add_patch(setup_rect2)
+                    if setup_time > 3:
+                        ax_gantt.text(current_time + setup_time/2, y_pos, 'Setup', 
+                                    ha='center', va='center', fontsize=7, 
+                                    style='italic', color=text_color)
+                    current_time = setup_end
+                elif current_time >= REGULAR_TIME_LIMIT:
+                    setup_rect = Rectangle((current_time, y_pos - 0.35), setup_time, 0.7,
+                                          facecolor=part_colors[part], edgecolor='red', 
+                                          linewidth=1, alpha=0.4, hatch='///')
+                    ax_gantt.add_patch(setup_rect)
+                    if setup_time > 3:
+                        ax_gantt.text(current_time + setup_time/2, y_pos, 'Setup\n(OT)', 
+                                    ha='center', va='center', fontsize=7, 
+                                    style='italic', color=text_color)
+                    current_time += setup_time
+                else:
+                    setup_rect = Rectangle((current_time, y_pos - 0.35), setup_time, 0.7,
+                                          facecolor=part_colors[part], edgecolor='black', 
+                                          linewidth=1, alpha=0.4)
+                    ax_gantt.add_patch(setup_rect)
+                    if setup_time > 3:
+                        ax_gantt.text(current_time + setup_time/2, y_pos, 'Setup', 
+                                    ha='center', va='center', fontsize=7, 
+                                    style='italic', color=text_color)
+                    current_time += setup_time
+
+            production_end = current_time + hours
+            
+            # Determine text color for visibility on part color
+            text_color = 'white' if part in ['Part1', 'Part3'] else 'black'
+            
+            if current_time < REGULAR_TIME_LIMIT and production_end > REGULAR_TIME_LIMIT:
+                regular_prod = REGULAR_TIME_LIMIT - current_time
+                ot_prod = hours - regular_prod
+                prod_rect1 = Rectangle((current_time, y_pos - 0.35), regular_prod, 0.7,
+                                     facecolor=part_colors[part], edgecolor='black', 
+                                     linewidth=1.5, alpha=0.8)
+                ax_gantt.add_patch(prod_rect1)
+                if regular_prod > 5:
+                    ax_gantt.text(current_time + regular_prod/2, y_pos, f'{part}\n{regular_prod:.1f}h',
+                                ha='center', va='center', fontsize=9, 
+                                fontweight='bold', color=text_color)
+                ot_rect = Rectangle((REGULAR_TIME_LIMIT, y_pos - 0.35), ot_prod, 0.7,
+                                   facecolor=part_colors[part], edgecolor='red', 
+                                   linewidth=2, alpha=0.6, hatch='///')
+                ax_gantt.add_patch(ot_rect)
+                if ot_prod > 3:
+                    ax_gantt.text(REGULAR_TIME_LIMIT + ot_prod/2, y_pos, f'{part}\n{ot_prod:.1f}h\nOT',
+                                ha='center', va='center', fontsize=8, 
+                                fontweight='bold', color='darkred')
+                current_time = production_end
+            elif current_time >= REGULAR_TIME_LIMIT:
+                ot_rect = Rectangle((current_time, y_pos - 0.35), hours, 0.7,
+                                   facecolor=part_colors[part], edgecolor='red', 
+                                   linewidth=2, alpha=0.6, hatch='///')
+                ax_gantt.add_patch(ot_rect)
+                ax_gantt.text(current_time + hours/2, y_pos, f'{part}\n{hours:.1f}h\nOT',
+                            ha='center', va='center', fontsize=8, 
+                            fontweight='bold', color='darkred')
+                current_time += hours
+            else:
+                prod_rect = Rectangle((current_time, y_pos - 0.35), hours, 0.7,
+                                     facecolor=part_colors[part], edgecolor='black', 
+                                     linewidth=1.5, alpha=0.8)
+                ax_gantt.add_patch(prod_rect)
+                if hours > 5:
+                    ax_gantt.text(current_time + hours/2, y_pos, f'{part}\n{hours:.1f}h',
+                                ha='center', va='center', fontsize=9, 
+                                fontweight='bold', color=text_color)
+                current_time += hours
+    
+    if current_time < TOTAL_AVAILABLE_HOURS:
+        idle_hours = TOTAL_AVAILABLE_HOURS - current_time
+        idle_rect = Rectangle((current_time, y_pos - 0.35), idle_hours, 0.7,
+                              facecolor='lightgray', edgecolor='gray',
+                              linewidth=0.5, alpha=0.3, hatch='...')
+        ax_gantt.add_patch(idle_rect)
+
+    y_labels.append(machine)
+    y_ticks.append(y_pos)
+    y_pos += 1
+
+ax_gantt.set_xlim(0, 175)
+ax_gantt.set_ylim(-0.5, len(machines) - 0.5)
+ax_gantt.set_xlabel('Hours', fontsize=11, fontweight='bold')
+ax_gantt.set_ylabel('Machines', fontsize=11, fontweight='bold')
+ax_gantt.set_title('Week 1 Production Gantt Chart - Cost Optimization', 
+                   fontsize=12, fontweight='bold', pad=10)
+ax_gantt.axvline(x=REGULAR_TIME_LIMIT, color='red', linestyle='--', alpha=0.7, 
+                linewidth=2.5)
+ax_gantt.set_yticks(y_ticks)
+ax_gantt.set_yticklabels(y_labels)
+ax_gantt.grid(True, axis='x', alpha=0.3, linestyle=':')
+ax_gantt.invert_yaxis()
+
+# Legend with proper edge colors for visibility
+legend_elements = []
+for part, color in part_colors.items():
+    # Add white edge for black part
+    edge_color = 'white' if part == 'Part1' else 'black'
+    legend_elements.append(mpatches.Patch(facecolor=color, edgecolor=edge_color, 
+                                         label=part, alpha=0.8, linewidth=2))
+
+legend_elements.append(mpatches.Patch(facecolor='white', edgecolor='red',
+                                      label='Overtime', hatch='///', linewidth=2))
+legend_elements.append(mpatches.Patch(facecolor='lightgray', edgecolor='gray',
+                                      label='Idle', hatch='...', alpha=0.5))
+
+ax_gantt.legend(handles=legend_elements, loc='upper right', fontsize=9,
+               framealpha=0.9, edgecolor='black')
+
+# Metrics box
+metrics_text = (
+    f'Key Metrics:\n'
+    f'• Total OT: {total_overtime:.1f}h\n'
+    f'• Max OT: {max_overtime:.1f}h\n'
+    f'• Machine Cost: ${machine_cost:.2f}\n'
+    f'• Support Cost: ${support_cost:.2f}\n'
+    f'• TOTAL: ${total_cost:.2f}'
+)
+
+ax_gantt.text(0.02, 0.98, metrics_text, transform=ax_gantt.transAxes,
+             fontsize=9, verticalalignment='top',
+             bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
+
+fig.suptitle(f'Task 4: Minimize Total Cost | Total OT: {total_overtime:.2f}h | Max OT: {max_overtime:.2f}h | Cost: ${total_cost:.2f}',
+            fontsize=14, fontweight='bold', y=0.97)
+
+plt.tight_layout()
+plt.show()
+
+# ============= DETAILED RESULTS =============
+print("\n" + "=" * 80)
+print("DETAILED RESULTS")
+print("=" * 80)
+
+print("\n--- OVERTIME BY MACHINE ---")
+for machine in machines:
+    ot = overtime_data[machine]
+    bar = '█' * int(ot / 2)
+    cost = ot * MACHINE_OT_COST
+    print(f"{machine}: {ot:6.2f}h {bar} (${cost:.2f})")
+
+print("\n--- PRODUCTION ALLOCATION ---")
+for machine in machines:
+    parts_produced = []
+    total_time = 0
+    for part in parts:
+        hours = schedule.loc[machine, part]
+        if hours is not None and hours > 0:
+            setup = setup_times_df.loc[machine, part]
+            if pd.notna(setup) and pulp.value(b[part, machine]) > 0.5:
+                total_time += setup
+            total_time += hours
+            parts_produced.append(f"{part}({hours:.1f}h)")
+    if parts_produced:
+        print(f"{machine}: {', '.join(parts_produced)} | Total: {total_time:.1f}h | OT: {overtime_data[machine]:.1f}h")
+
+print("\n--- DEMAND VERIFICATION ---")
+for idx, part in enumerate(parts):
+    total_produced = 0
+    for m in machines:
+        if schedule.loc[m, part] is not None and schedule.loc[m, part] > 0:
+            total_produced += schedule.loc[m, part] * rates_df.loc[m, part] * yields_dict[part]
+    demand = demand_week1[idx]
+    satisfied = total_produced >= demand - 1
+    status = "✓" if satisfied else "✗"
+    print(f"{part}: Demand={demand:,}, Produced={total_produced:,.0f} {status}")
+
+print("\n" + "=" * 80)
+print("COST SUMMARY")
+print("=" * 80)
+print(f"Machine Overtime Cost: ${machine_cost:.2f}")
+print(f"Support Personnel Cost: ${support_cost:.2f}")
+print(f"TOTAL COST: ${total_cost:.2f}")
+print("=" * 80)
+print("✓ Task 4 Complete!")
+print("=" * 80)
